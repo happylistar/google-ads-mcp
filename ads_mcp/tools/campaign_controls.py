@@ -1,5 +1,6 @@
 """Milesub campaign controls; require validation and explicit user approval."""
 from typing import Literal
+import math
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -12,7 +13,7 @@ campaign_controls_mcp = FastMCP("campaign_controls")
 def update_campaign_control(
     customer_id: str,
     campaign_id: str,
-    field: Literal["status", "daily_budget_micros"],
+    field: Literal["status", "daily_budget_micros", "target_roas"],
     value: str,
     login_customer_id: str | None = None,
     validate_only: bool = True,
@@ -33,7 +34,9 @@ def update_campaign_control(
         rows = list(search.search(customer_id=cid, query=(
             "SELECT campaign.id, campaign.name, campaign.status, "
             "campaign_budget.resource_name, campaign_budget.amount_micros, "
-            "campaign_budget.explicitly_shared, customer.currency_code "
+            "campaign_budget.explicitly_shared, customer.currency_code, "
+            "campaign.bidding_strategy, campaign.bidding_strategy_type, "
+            "campaign.maximize_conversion_value.target_roas, campaign.target_roas.target_roas "
             "FROM campaign WHERE campaign.id = " + campaign_id)))
         if len(rows) != 1:
             raise ToolError("Campaign not uniquely found")
@@ -66,6 +69,28 @@ def update_campaign_control(
         request = client.get_type("MutateCampaignBudgetsRequest")
         service = utils.get_googleads_service_from_client(client, "CampaignBudgetService")
         mutate = service.mutate_campaign_budgets
+    elif field == "target_roas":
+        if row.campaign.bidding_strategy:
+            raise ToolError("Portfolio bidding strategy not supported")
+        strategy = row.campaign.bidding_strategy_type.name
+        if strategy not in ("MAXIMIZE_CONVERSION_VALUE", "TARGET_ROAS"):
+            raise ToolError("Existing value-based bidding strategy required")
+        try:
+            target = float(value)
+        except ValueError:
+            raise ToolError("ROAS must be a ratio, e.g. 4.0 for 400%")
+        if not math.isfinite(target) or target <= 0:
+            raise ToolError("ROAS must be positive and finite")
+        attr = strategy.lower()
+        old = str(getattr(row.campaign, attr).target_roas)
+        value = str(target)
+        op = client.get_type("CampaignOperation")
+        op.update.resource_name = f"customers/{cid}/campaigns/{campaign_id}"
+        getattr(op.update, attr).target_roas = target
+        op.update_mask.paths.append(attr + ".target_roas")
+        request = client.get_type("MutateCampaignsRequest")
+        service = utils.get_googleads_service_from_client(client, "CampaignService")
+        mutate = service.mutate_campaigns
     else:
         raise ToolError("Unsupported field")
     if old == value:
@@ -83,11 +108,20 @@ def update_campaign_control(
         request.validate_only = True
         mutate(request=request)
 
+    def read_value(current):
+        if field == "status":
+            return current.campaign.status.name
+        if field == "target_roas":
+            if (current.campaign.bidding_strategy or
+                current.campaign.bidding_strategy_type.name != strategy):
+                raise ToolError("Bidding strategy changed")
+            return str(getattr(current.campaign, attr).target_roas)
+        return str(current.campaign_budget.amount_micros)
+
     def commit():
         validate()
         current = read()
-        actual = (current.campaign.status.name if field == "status"
-                  else str(current.campaign_budget.amount_micros))
+        actual = read_value(current)
         if actual != old or (field == "daily_budget_micros" and
             (current.campaign_budget.explicitly_shared or
              current.campaign_budget.resource_name != row.campaign_budget.resource_name)):
@@ -96,8 +130,7 @@ def update_campaign_control(
         mutate(request=request)
         try:
             after = read()
-            actual = (after.campaign.status.name if field == "status"
-                      else str(after.campaign_budget.amount_micros))
+            actual = read_value(after)
         except Exception:
             return "Mutation submitted; readback failed. Do not retry before checking state."
         return f"Mutation submitted. Readback: {actual}; expected: {value}."
