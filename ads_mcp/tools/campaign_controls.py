@@ -1,4 +1,3 @@
-
 """Milesub campaign controls; require validation and explicit user approval."""
 
 from typing import Literal
@@ -36,9 +35,7 @@ def update_campaign_control(
     ):
         raise ToolError("Unsupported account or campaign ID")
     client = utils.get_googleads_client(login_customer_id=login_customer_id)
-    search = utils.get_googleads_service_from_client(
-        client, "GoogleAdsService"
-    )
+    search = utils.get_googleads_service_from_client(client, "GoogleAdsService")
 
     def read():
         rows = list(
